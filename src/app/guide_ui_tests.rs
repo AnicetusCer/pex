@@ -19,6 +19,11 @@ fn show_a_film_request_after_its_original_one_shot_expires() {
 }
 
 #[test]
+fn refresh_a_rescheduled_recording_while_the_film_is_on_air() {
+    run_portable_test("app::guide_ui_tests::portable_on_air");
+}
+
+#[test]
 fn hd_upgrade_requires_evidence_for_the_airing() {
     run_portable_test("app::guide_ui_tests::portable_sky_mix_quality");
 }
@@ -26,6 +31,72 @@ fn hd_upgrade_requires_evidence_for_the_airing() {
 #[test]
 fn scroll_a_large_guide_with_wrapped_titles() {
     run_portable_test("app::guide_ui_tests::portable_scroll_fixture");
+}
+
+#[test]
+fn recording_badges_fit_beside_details_when_the_window_is_restored() {
+    run_portable_test("app::guide_ui_tests::portable_compact_guide");
+}
+
+#[test]
+#[ignore = "parent creates an isolated portable install"]
+fn portable_compact_guide() {
+    use super::scheduled::RecordingStatus;
+    use eframe::egui as eg;
+    let guide = config::base_dir().join("guide.db");
+    database(&guide);
+    let db = Connection::open(&guide).unwrap();
+    db.execute_batch(
+        "DELETE FROM metadata_items; DELETE FROM media_items;
+        WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<7)
+        INSERT INTO metadata_items(id,title,year,metadata_type)
+          SELECT i, printf('Film %d', i), 1999, 1 FROM seq;",
+    )
+    .unwrap();
+    let today = chrono::Utc::now().timestamp().div_euclid(86_400) * 86_400;
+    db.execute(
+        "INSERT INTO media_items(id,metadata_item_id,begins_at)
+        SELECT id,id,?1+id FROM metadata_items",
+        [today],
+    )
+    .unwrap();
+    drop(db);
+    config::save_connection(&guide, None, true).unwrap();
+    let mut ui = TestUi {
+        screen: Some(eg::vec2(1920.0, 1080.0)),
+        ..Default::default()
+    };
+    ui.frames_until("seven guide cards", |app| app.rows.len() == 7);
+    ui.app.poster_width_ui = 143.0;
+    ui.app.rows[3].scheduled = RecordingStatus::Exact;
+    ui.app.rows[5].scheduled = RecordingStatus::Exact;
+    ui.app.rows[6].scheduled = RecordingStatus::Film;
+    ui.app.selected_idx = Some(3);
+    for width in [1920.0, 800.0, 1920.0] {
+        ui.screen = Some(eg::vec2(width, 600.0));
+        ui.frame(vec![]);
+        ui.frame(vec![]);
+        let frame = ui.frame(vec![]);
+        // The selected film's preview must show the badge above the fold, too.
+        let divider = width - ui.app.detail_panel_width;
+        assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape,
+            eg::Shape::Text(t) if t.galley.text()=="REC"
+                && shape.clip_rect.contains(t.visual_bounding_rect().center())
+                && t.visual_bounding_rect().left() > divider)));
+        for idx in [3usize, 5] {
+            let id = eg::Id::new(("card_sel", idx));
+            let card = ui.ctx.read_response(id).expect("card inside the guide");
+            assert!(
+                card.rect.right() <= width - ui.app.detail_panel_width,
+                "Card {idx} behind Details at {width}: {:?}",
+                card.rect
+            );
+            assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape,
+                eg::Shape::Text(t) if t.galley.text()=="REC"
+                    && shape.clip_rect.contains(t.visual_bounding_rect().center())
+                    && card.rect.contains(t.visual_bounding_rect().center()))));
+        }
+    }
 }
 
 #[test]
@@ -133,6 +204,35 @@ fn painted_airing_labels(ui: &mut TestUi) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+fn assert_guide_has_no_scan_banner(ui: &mut TestUi) {
+    assert!(!ui.app.show_advanced_popup);
+    let frame = ui.frame(Vec::new());
+    let labels: Vec<_> = frame
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            eframe::egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    assert!(labels.contains(&"Advanced."));
+    for label in [
+        "Retry owned scan",
+        "Refresh library database",
+        "Refresh recordings",
+    ]
+    .into_iter()
+    .chain(ui.app.owned_notice.as_deref())
+    .chain(ui.app.recording_notice.as_deref())
+    .chain(ui.app.setup_warnings.iter().map(String::as_str))
+    {
+        assert!(
+            !labels.contains(&label),
+            "Unexpected guide message: {label}"
+        );
+    }
 }
 
 #[test]
@@ -412,6 +512,132 @@ fn portable_simulcasts() {
 
 #[test]
 #[ignore = "parent creates an isolated portable install"]
+fn portable_on_air() {
+    use super::scheduled::RecordingStatus;
+    use std::time::{Duration, SystemTime};
+    let root = config::base_dir().join("source");
+    fs::create_dir(&root).unwrap();
+    let guide = root.join("guide.db");
+    let library = root.join("library.db");
+    database(&guide);
+    database(&library);
+    let start = chrono::Utc::now().timestamp() - 1_800;
+    let end = start + 7_200;
+    {
+        let db = Connection::open(&guide).unwrap();
+        db.execute_batch(
+            r#"ALTER TABLE metadata_items ADD COLUMN extra_data TEXT;
+            ALTER TABLE media_items ADD COLUMN ends_at INTEGER;
+            UPDATE metadata_items SET user_thumb_url=NULL,
+                extra_data='{"at:subscriptionID":"42","at:subscriptionType":"movie"}';
+            DELETE FROM media_items;"#,
+        )
+        .unwrap();
+        for (time, station) in [(start, "OTHER"), (start, "SKYMIX"), (end + 3600, "OTHER")] {
+            db.execute(
+                "INSERT INTO media_items(metadata_item_id,begins_at,ends_at,extra_data)
+                VALUES(1,?1,?1+7200,?2)",
+                params![
+                    time,
+                    serde_json::json!({
+                        "at:channelIdentifier":station, "at:channelCallSign":station
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        }
+        let db = Connection::open(&library).unwrap();
+        db.execute_batch(
+            "CREATE TABLE media_grabs(status INTEGER, extra_data TEXT);
+            CREATE TABLE media_subscriptions(id INTEGER, extra_data TEXT);
+            CREATE TABLE metadata_subscription_desired_items(sub_id INTEGER, remote_id TEXT);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO media_subscriptions VALUES(42,?1)",
+            [serde_json::json!({
+                "hi:guid":"imdb://tt1234567", "pr:oneShot":"1",
+                "pv:airingTimes":(start-7_200).to_string(),
+                "pv:airingChannels":"skymix%3D011%2520SKYMIX%2520%2528Sky%2520Mix%2529"
+            })
+            .to_string()],
+        )
+        .unwrap();
+    }
+    config::save_connection(&guide, Some(&library), false).unwrap();
+    let mut ui = TestUi::default();
+    ui.frames_until("in-progress guide", |app| {
+        !app.owned_scan_in_progress && app.rows.len() == 3
+    });
+    let check_card = |ui: &mut TestUi| {
+        assert_eq!(ui.app.filtered_guide().days[0].1, [1]);
+        assert_eq!(ui.app.rows[1].channel_raw.as_deref(), Some("SKYMIX"));
+        assert_eq!(ui.app.rows[1].scheduled, RecordingStatus::Film);
+        assert_eq!(ui.app.rows[0].scheduled, RecordingStatus::None);
+        assert_eq!(ui.app.rows[2].scheduled, RecordingStatus::None);
+        ui.label("Film REC");
+    };
+    check_card(&mut ui);
+    ui.press("Advanced.");
+    ui.press("Refresh recordings");
+    ui.frames_until("refreshed while on air", |app| {
+        !app.owned_scan_in_progress && app.recording_notice.is_some()
+    });
+    ui.press("Advanced.");
+    check_card(&mut ui);
+    ui.press("Film REC");
+    ui.label("On air now · Recording requested for this film");
+
+    let until = SystemTime::UNIX_EPOCH + Duration::from_secs(end as u64);
+    let row = &ui.app.rows[1];
+    assert!(row.on_air_at(row.airing.unwrap()));
+    assert!(row.on_air_at(until - Duration::from_secs(1)));
+    assert!(!row.on_air_at(until));
+    assert_eq!(row.recording_at(until), RecordingStatus::None);
+    let after = ui.app.filtered_guide_at(until);
+    assert_eq!(after.days[0].1, [2]);
+    assert!(after.scheduled_elsewhere.is_empty());
+
+    // A channel filter must still exclude the matching station.
+    ui.app.selected_channels.insert("OTHER".into());
+    assert!(ui.app.filtered_guide().scheduled_elsewhere.is_empty());
+    ui.app.selected_channels.clear();
+    // Plex still links the film's repeats after its original booking starts.
+    // With that showing present, the next one on the same channel is unbooked.
+    ui.app.rows[2].guide_channel = ui.app.rows[1].guide_channel.clone();
+    ui.app.rows[2].channel_raw = ui.app.rows[1].channel_raw.clone();
+    Connection::open(&library)
+        .unwrap()
+        .execute(
+            "UPDATE media_subscriptions SET extra_data=json_set(extra_data, '$.\"pv:airingTimes\"', ?1)",
+            [start.to_string()],
+        )
+        .unwrap();
+    ui.press("Advanced.");
+    ui.press("Refresh recordings");
+    ui.frames_until("original booking on air", |app| {
+        !app.owned_scan_in_progress && app.rows[1].scheduled == RecordingStatus::Exact
+    });
+    assert_eq!(ui.app.rows[2].scheduled, RecordingStatus::None);
+    ui.press("Advanced.");
+    Connection::open(&library)
+        .unwrap()
+        .execute("DELETE FROM media_subscriptions", [])
+        .unwrap();
+    ui.press("Advanced.");
+    ui.press("Refresh recordings");
+    ui.frames_until("cancelled while on air", |app| {
+        !app.owned_scan_in_progress
+            && app
+                .rows
+                .iter()
+                .all(|r| r.scheduled == RecordingStatus::None)
+    });
+}
+
+#[test]
+#[ignore = "parent creates an isolated portable install"]
 fn portable_expired_one_shot() {
     use super::scheduled::RecordingStatus;
     let source = config::base_dir().join("source");
@@ -481,8 +707,10 @@ fn portable_expired_one_shot() {
                 .iter()
                 .any(|r| r.scheduled == RecordingStatus::Film)
     });
+    ui.app.current_range = super::DayRange::Four;
+    ui.frame(vec![]);
     for row in &ui.app.rows {
-        let expected = if row.title == "Rescheduled Film" {
+        let expected = if row.channel_raw.as_deref() == Some("TOGETUK") {
             RecordingStatus::Film
         } else {
             RecordingStatus::None
@@ -490,6 +718,38 @@ fn portable_expired_one_shot() {
         assert_eq!(row.scheduled, expected, "{}", row.title);
     }
     ui.label("Film REC");
+    assert_guide_has_no_scan_banner(&mut ui);
+
+    // A recent request can still reference the old time on the same station.
+    Connection::open(&library)
+        .unwrap()
+        .execute(
+            "UPDATE media_subscriptions SET extra_data=json_set(extra_data, '$.\"pv:airingTimes\"', ?1)",
+            [(first - 7_200).to_string()],
+        )
+        .unwrap();
+    let mirror = config::local_library_db_path();
+    let before = fs::read(&mirror).unwrap();
+    ui.press("Advanced.");
+    ui.label(&ui.app.owned_notice.clone().unwrap());
+    ui.press("Refresh recordings");
+    ui.frames_until("shifted airing on the requested station", |app| {
+        !app.owned_scan_in_progress
+            && app.rows.iter().any(|r| {
+                r.channel_raw.as_deref() == Some("TOGETUK") && r.scheduled == RecordingStatus::Film
+            })
+            && app
+                .rows
+                .iter()
+                .filter(|r| r.scheduled == RecordingStatus::Film)
+                .count()
+                == 1
+    });
+    ui.label(&ui.app.recording_notice.clone().unwrap());
+    assert_eq!(fs::read(&mirror).unwrap(), before);
+    ui.press("Advanced.");
+    ui.label("Film REC");
+    assert_guide_has_no_scan_banner(&mut ui);
 
     // When Plex supplies the replacement booking, only that showing gets REC.
     let grab = serde_json::json!({
@@ -519,6 +779,48 @@ fn portable_expired_one_shot() {
         );
     }
     ui.label("REC");
+
+    // Cancelling the request must also work when the full copy is still fresh.
+    Connection::open(&library)
+        .unwrap()
+        .execute_batch("DELETE FROM media_grabs; DELETE FROM media_subscriptions;")
+        .unwrap();
+    let mut reopened = TestUi::default();
+    reopened.frames_until("startup recording refresh", |app| {
+        !app.owned_scan_in_progress && app.recording_notice.is_some() && app.rows.len() == 4
+    });
+    assert!(reopened
+        .app
+        .rows
+        .iter()
+        .all(|r| r.scheduled == RecordingStatus::None));
+    fs::rename(&library, source.join("offline.db")).unwrap();
+    reopened.press("Advanced.");
+    let last_refresh = reopened.app.recording_notice.clone();
+    reopened.press("Refresh recordings");
+    reopened.frames_until("offline recording refresh", |app| {
+        !app.owned_scan_in_progress && app.advanced_feedback.is_some()
+    });
+    let feedback = reopened.app.advanced_feedback.clone().unwrap();
+    assert!(feedback.contains("Try Refresh recordings again"));
+    assert_eq!(reopened.app.recording_notice, last_refresh);
+    assert!(reopened
+        .app
+        .rows
+        .iter()
+        .all(|r| r.scheduled == RecordingStatus::None));
+    reopened.press("Refresh library database");
+    reopened.frames_until("offline fallback", |app| !app.owned_scan_in_progress);
+    let fallback = reopened.app.owned_notice.clone().unwrap();
+    assert!(fallback.contains("Live library unavailable"));
+    reopened.label(&fallback);
+    reopened.press("Advanced.");
+    assert_guide_has_no_scan_banner(&mut reopened);
+    assert!(reopened
+        .app
+        .rows
+        .iter()
+        .all(|r| r.scheduled == RecordingStatus::None));
 }
 
 #[test]
@@ -658,6 +960,7 @@ fn portable_guide_details() {
     ui.press("Owned Details");
     ui.label("Matched by the same Plex metadata identifier.");
     ui.label("/fixture/Fixture Movie (2020).mkv");
+    assert_guide_has_no_scan_banner(&mut ui);
     ui.press("Filters");
     ui.press("HD only");
     ui.label("Other showings (1)");

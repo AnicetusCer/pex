@@ -20,31 +20,36 @@ pub(super) struct FilteredGuide {
 }
 
 impl crate::app::PexApp {
-    /// Group only showings that pass the current filters. Pick the next one
-    /// still to air, or the most recent one if all its showings have started.
     pub(super) fn filtered_guide(&self) -> FilteredGuide {
-        let now = SystemTime::now();
+        self.filtered_guide_at(SystemTime::now())
+    }
+
+    /// Keep a booked showing on its card while it airs. Otherwise prefer the
+    /// next showing, then the most recent one, within the current filters.
+    pub(super) fn filtered_guide_at(&self, now: SystemTime) -> FilteredGuide {
         let mut films = HashMap::new();
         for (idx, starts) in self.matching_airings(now, None) {
             let row = &self.rows[idx];
             let distance = starts
                 .duration_since(now)
                 .unwrap_or_else(|past| past.duration());
-            let rank = (starts < now, distance, idx, starts);
+            let recording = row.recording_at(now);
+            let active = row.on_air_at(now) && recording != super::scheduled::RecordingStatus::None;
+            let rank = (!active, starts < now, distance, idx, starts);
             let (best, scheduled) = films
                 .entry(row.film_key.as_str())
                 .or_insert((rank, super::scheduled::RecordingStatus::None));
             *best = (*best).min(rank);
-            *scheduled = (*scheduled).max(row.scheduled);
+            *scheduled = (*scheduled).max(recording);
         }
 
         let mut days = BTreeMap::<i64, Vec<usize>>::new();
         let mut scheduled_elsewhere = HashMap::new();
-        for ((_, _, idx, starts), scheduled) in films.into_values() {
+        for ((_, _, _, idx, starts), scheduled) in films.into_values() {
             let row = &self.rows[idx];
             let day = crate::app::utils::day_bucket(starts);
             days.entry(day).or_default().push(idx);
-            if scheduled > row.scheduled {
+            if scheduled > row.recording_at(now) {
                 scheduled_elsewhere.insert(idx, scheduled);
             }
         }
@@ -82,7 +87,7 @@ impl crate::app::PexApp {
             }
             let starts = row.airing?;
             let day = crate::app::utils::day_bucket(starts);
-            if day < today || end.is_some_and(|end| day >= end) {
+            if (day < today && !row.on_air_at(now)) || end.is_some_and(|end| day >= end) {
                 return None;
             }
             if !query.is_empty() && !row.title.to_lowercase().contains(&query) {

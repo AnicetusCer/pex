@@ -5,7 +5,7 @@ use std::{fs, io};
 // Compare filesystem identities as well as paths: junctions, mapped drives and
 // UNC spellings can all reach the same Windows file.
 #[cfg(windows)]
-fn identity(path: &Path) -> io::Result<(u64, u64, u64)> {
+pub(super) fn identity(path: &Path) -> io::Result<(u64, u64, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
     // Request file attributes only, including on directories. The source is
     // never opened for writing and no SQLite handle is involved.
@@ -22,7 +22,7 @@ fn identity(path: &Path) -> io::Result<(u64, u64, u64)> {
 }
 
 #[cfg(unix)]
-fn identity(path: &Path) -> io::Result<(u64, u64, u64)> {
+pub(super) fn identity(path: &Path) -> io::Result<(u64, u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let info = fs::metadata(path)?;
     Ok((info.dev(), info.ino(), info.nlink()))
@@ -80,9 +80,11 @@ fn same_parent(a: &Path, b: &Path) -> bool {
 /// Call before considering a cached mirror or a backup. Reject linked outputs
 /// even when the configured source is offline or its name has changed.
 pub(super) fn check<'a>(dst: &Path, sources: impl IntoIterator<Item = &'a Path>) -> io::Result<()> {
-    let paths = database_files(dst)
-        .into_iter()
-        .chain([last_sync_marker_path(dst), provenance_path(dst)]);
+    let paths = database_files(dst).into_iter().chain([
+        last_sync_marker_path(dst),
+        provenance_path(dst),
+        super::live::cache_path(dst),
+    ]);
     let mut outputs = Vec::new();
     for path in paths {
         let id = match fs::symlink_metadata(&path) {

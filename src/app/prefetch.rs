@@ -233,6 +233,7 @@ mod tests {
             url: format!("https://posters.example.invalid/{key}.jpg"),
             key: key.into(),
             airing: None,
+            airing_end: None,
             year: None,
             channel: None,
             channel_raw: None,

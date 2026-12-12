@@ -61,15 +61,17 @@ impl crate::app::PexApp {
                         let genres = row.genres.clone();
                         let summary = row.summary.clone();
                         let film_key = row.film_key.clone();
-                        let scheduled = row.scheduled;
+                        let now = std::time::SystemTime::now();
+                        let recording = row.recording_at(now);
+                        let on_air = row.on_air_at(now);
 
                         // Poster preview (uses small texture if available)
                         ui.add_space(4.0);
                         let avail_w = ui.available_width().clamp(120.0, 520.0);
                         let poster_size = eg::vec2(avail_w, avail_w * 1.5);
 
-                        if let Some(tex) = poster_tex {
-                            ui.image((tex.id(), poster_size));
+                        let poster_rect = if let Some(tex) = poster_tex {
+                            ui.image((tex.id(), poster_size)).rect
                         } else {
                             // Placeholder if texture not ready
                             let (rect, _resp) =
@@ -91,7 +93,16 @@ impl crate::app::PexApp {
                                 eg::FontId::proportional(14.0),
                                 eg::Color32::WHITE,
                             );
-                        }
+                            rect
+                        };
+                        super::ui::grid::draw_recording_badge(
+                            ui,
+                            ui.id().with(("preview", sel)),
+                            poster_rect,
+                            recording,
+                            Default::default(),
+                            on_air,
+                        );
 
                         ui.add_space(8.0);
 
@@ -136,7 +147,7 @@ impl crate::app::PexApp {
                             ui.weak(format!("{channel_display}  •  {}", format_airtime(airing)));
                         }
 
-                        if let Some(label) = scheduled.detail() {
+                        if let Some(label) = recording.detail(on_air) {
                             ui.label(
                                 eg::RichText::new(label)
                                     .color(eg::Color32::from_rgb(220, 80, 80))
@@ -161,7 +172,8 @@ impl crate::app::PexApp {
                                             channel_name(other)
                                         ));
                                         let quality = other.airing_quality.label();
-                                        let recording = other.scheduled.detail();
+                                        let recording =
+                                            other.recording_at(now).detail(other.on_air_at(now));
                                         if quality.is_some() || recording.is_some() {
                                             ui.horizontal_wrapped(|ui| {
                                                 if let Some(label) = quality {

@@ -5,7 +5,7 @@ use eframe::egui as eg;
 impl crate::app::PexApp {
     // ---------- TOP BAR ----------
     pub(crate) fn ui_render_topbar(&mut self, ui: &mut eg::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let mut dirty = false;
             const DAY_OPTIONS: [(DayRange, &str); 5] = [
                 (DayRange::Two, "2 days"),
@@ -181,8 +181,10 @@ impl crate::app::PexApp {
             ui.separator();
 
             if ui.button("Advanced.").clicked() {
-                self.advanced_paths.start(ui.ctx());
-                self.show_advanced_popup = true;
+                self.show_advanced_popup = !self.show_advanced_popup;
+                if self.show_advanced_popup {
+                    self.advanced_paths.start(ui.ctx());
+                }
             }
             if ui.button("Connect to Plex").clicked() {
                 self.open_connection_setup();
@@ -354,14 +356,22 @@ impl crate::app::PexApp {
         }
 
         let mut open = self.show_advanced_popup;
+        let screen = ctx.screen_rect();
+        let width = 420.0;
         eg::Window::new("Advanced controls")
             .collapsible(false)
             .resizable(false)
-            .default_width(360.0)
+            .default_pos(eg::pos2(
+                screen.center().x - width / 2.0,
+                screen.top() + 48.0,
+            ))
+            .default_size([width, (screen.height() * 0.75).min(620.0)])
             .vscroll(true)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
+                    self.advanced_owned_controls(ui);
+                    ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Ratings key…").clicked() {
                             self.open_rating_key_editor(None);
@@ -375,12 +385,17 @@ impl crate::app::PexApp {
                     ui.separator();
                     ui.strong("Path status");
                     self.advanced_paths.show(ui);
+                    if !self.setup_warnings.is_empty() {
+                        ui.collapsing("Connection details at startup", |ui| {
+                            for warning in &self.setup_warnings {
+                                ui.label(warning);
+                            }
+                        });
+                    }
                     ui.separator();
                     self.advanced_prefetch_controls(ui);
                     ui.separator();
                     self.advanced_poster_controls(ui, ctx);
-                    ui.separator();
-                    self.advanced_owned_controls(ui);
                     ui.separator();
                     self.advanced_prefs_controls(ui);
                     self.advanced_feedback_section(ui);
@@ -445,42 +460,57 @@ impl crate::app::PexApp {
     }
 
     fn advanced_owned_controls(&mut self, ui: &mut eg::Ui) {
-        ui.label(eg::RichText::new("Owned library cache").strong());
-        if ui
-            .add_enabled(
-                self.owned_scan_available && !self.owned_scan_in_progress,
-                eg::Button::new("Refresh owned scan"),
-            )
-            .clicked()
-        {
-            self.refresh_owned_scan();
-            self.advanced_feedback = Some("Owned scan refresh started.".into());
-            self.set_status("Refreshing owned library.");
-        }
-
-        let owned_running = self.owned_scan_in_progress;
-        let owned_messages: Vec<String> =
-            self.owned_scan_messages.iter().take(6).cloned().collect();
+        ui.strong("Library and recordings");
+        ui.horizontal_wrapped(|ui| {
+            let available = self.owned_scan_available && !self.owned_scan_in_progress;
+            if ui
+                .add_enabled(available, eg::Button::new("Refresh library database"))
+                .on_hover_text("Update your films and recording badges from the selected Plex library.")
+                .clicked()
+            {
+                self.advanced_feedback = None;
+                self.refresh_owned_scan();
+            }
+            if matches!(self.owned_source, Some(crate::app::owned::LibrarySource::Live(_)))
+                && ui.add_enabled(available, eg::Button::new("Refresh recordings"))
+                    .on_hover_text("Check recording badges first. PEX refreshes the full library if the schedule has moved.")
+                    .clicked()
+            {
+                self.advanced_feedback = None;
+                self.refresh_recordings();
+            }
+        });
 
         ui.add_space(4.0);
-        if owned_running {
+        if self.owned_scan_in_progress {
             ui.horizontal(|ui| {
                 ui.add(eg::Spinner::new().size(14.0));
-                ui.label("Owned scan in progress.");
+                ui.label("Refresh in progress.");
             });
         } else {
-            ui.label(
-                eg::RichText::new(self.owned_notice.as_deref().unwrap_or("Owned scan ready."))
-                    .weak(),
-            );
+            if let Some(notice) = &self.owned_notice {
+                ui.label(notice);
+            }
+            // A failed refresh can leave badges from the last successful scan.
+            if let Some(source) = self
+                .owned_library
+                .as_ref()
+                .and_then(|lib| lib.snapshot.as_ref())
+            {
+                if Some(source) != self.owned_notice.as_ref() {
+                    ui.weak(source);
+                }
+            }
+            if let Some(notice) = &self.recording_notice {
+                ui.label(notice);
+            }
         }
-        for (idx, msg) in owned_messages.iter().enumerate() {
-            let text = if idx == 0 {
-                eg::RichText::new(msg).strong()
-            } else {
-                eg::RichText::new(msg).weak()
-            };
-            ui.label(text);
+        if !self.owned_scan_messages.is_empty() {
+            ui.collapsing("Recent activity", |ui| {
+                for msg in self.owned_scan_messages.iter().take(6) {
+                    ui.label(msg);
+                }
+            });
         }
     }
 

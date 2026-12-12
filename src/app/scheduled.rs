@@ -20,9 +20,11 @@ pub enum RecordingStatus {
 }
 
 impl RecordingStatus {
-    pub(super) fn detail(self) -> Option<&'static str> {
+    pub(super) fn detail(self, on_air: bool) -> Option<&'static str> {
         match self {
             Self::None => None,
+            Self::Film if on_air => Some("On air now · Recording requested for this film"),
+            Self::Exact if on_air => Some("On air now · Scheduled to record"),
             Self::Film => Some("Recording requested for this film"),
             Self::Slot => Some("Recording scheduled; channel unconfirmed"),
             Self::Exact => Some("Scheduled to record"),
@@ -208,12 +210,34 @@ impl Slots {
     }
 }
 
+struct LinkedRequest {
+    guids: HashSet<String>,
+    past_slots: Vec<(i64, BookingChannel)>,
+}
+
+impl LinkedRequest {
+    fn includes_airing(&self, row: &super::PosterRow) -> bool {
+        let Some(time) = row.airing.and_then(system_time_to_unix) else {
+            return false;
+        };
+        self.past_slots.iter().any(|(start, channel)| {
+            *start == time
+                && (matches!(channel, BookingChannel::Unspecified)
+                    || channel.matches(&[&row.guide_channel])[0] > StationMatch::Unknown)
+        }) && row
+            .guid
+            .as_deref()
+            .and_then(utils::canonicalize_guid)
+            .is_some_and(|guid| self.guids.contains(&guid))
+    }
+}
+
 #[derive(Default)]
 pub struct ScheduledIndex {
     films: HashSet<String>,
     grabs: Slots,
     subscriptions: Slots,
-    past_one_shots: HashMap<i64, HashSet<String>>,
+    past_one_shots: HashMap<i64, LinkedRequest>,
     booked_identities: HashSet<String>,
     indexed_at: i64,
 }
@@ -230,7 +254,19 @@ impl ScheduledIndex {
         let mut stats = super::ScheduledMatchStats::default();
         // Resolve against the complete guide before UI/channel filters hide simulcasts.
         let mut simultaneous: HashMap<(&str, Option<SystemTime>), Vec<usize>> = HashMap::new();
+        let mut original_airings = HashSet::new();
         for (idx, row) in rows.iter().enumerate() {
+            // A subscription link is shared by repeats. If the original booking
+            // is still in the guide, its start time passing is not a move.
+            if let Some(id) = row.movie_subscription_id {
+                if self
+                    .past_one_shots
+                    .get(&id)
+                    .is_some_and(|r| r.includes_airing(row))
+                {
+                    original_airings.insert(id);
+                }
+            }
             simultaneous
                 .entry((&row.film_key, row.airing))
                 .or_default()
@@ -246,14 +282,18 @@ impl ScheduledIndex {
             let (statuses, kind) =
                 self.match_slot(guid.as_deref(), title.as_deref(), time, &stations);
             for (idx, status) in group.into_iter().zip(statuses) {
-                // The guide can still link a film to a one-shot whose stored
-                // airtime has passed. This confirms the request, not the showing.
+                // The guide can still link a film to a one-shot whose stored airtime has passed.
                 let (status, kind) = if kind == ScheduledMatchKind::None
+                    && !rows[idx]
+                        .movie_subscription_id
+                        .is_some_and(|id| original_airings.contains(&id))
                     && self.has_linked_past_request(
                         rows[idx].movie_subscription_id,
                         guid.as_deref(),
                         title.as_deref(),
                         time,
+                        rows[idx].airing_end.and_then(system_time_to_unix),
+                        &rows[idx].guide_channel,
                     ) {
                     (RecordingStatus::Film, ScheduledMatchKind::Guid)
                 } else {
@@ -281,15 +321,28 @@ impl ScheduledIndex {
         guid: Option<&str>,
         title: Option<&str>,
         time: Option<i64>,
+        ends_at: Option<i64>,
+        station: &GuideChannel,
     ) -> bool {
         let (Some(id), Some(guid), Some(time)) = (subscription_id, guid, time) else {
             return false;
         };
-        time >= self.indexed_at
-            && self
-                .past_one_shots
-                .get(&id)
-                .is_some_and(|ids| ids.contains(guid))
+        // A shifted one-shot can still refer to the film now on air. Without
+        // an end time, retain the conservative start-time limit.
+        ends_at.map_or(time >= self.indexed_at, |end| end > self.indexed_at)
+            && self.past_one_shots.get(&id).is_some_and(|request| {
+                request.guids.contains(guid)
+                    && request.past_slots.iter().any(|(start, channel)| {
+                        // Keep station evidence even after the ordinary slot expires.
+                        // Legacy links without a channel carry film-level evidence only.
+                        match channel {
+                            BookingChannel::Unspecified => {
+                                *start < self.indexed_at.saturating_sub(86_400)
+                            }
+                            _ => channel.matches(&[station])[0] > StationMatch::Unknown,
+                        }
+                    })
+            })
             && !title.is_some_and(|key| self.booked_identities.contains(key))
     }
 
@@ -402,7 +455,7 @@ pub(crate) fn load_scheduled_index() -> Result<ScheduledIndex, String> {
     read_scheduled_index(&conn, now)
 }
 
-fn read_scheduled_index(conn: &Connection, now: i64) -> Result<ScheduledIndex, String> {
+pub(super) fn read_scheduled_index(conn: &Connection, now: i64) -> Result<ScheduledIndex, String> {
     let mut stmt = conn
         .prepare(
             r#"
@@ -474,14 +527,19 @@ fn read_scheduled_index(conn: &Connection, now: i64) -> Result<ScheduledIndex, S
             .grabs
             .0
             .keys()
-            .chain(index.subscriptions.0.keys())
+            .chain(
+                index
+                    .subscriptions
+                    .0
+                    .keys()
+                    .filter(|(_, time)| *time >= now),
+            )
             .map(|(identity, _)| identity.clone())
             .collect();
-        // A retained booking under any GUID used by the subscription supersedes
-        // the old film-level link, even when the guide uses a different GUID alias.
+        // A grab or future subscription slot under any GUID alias supersedes the film request.
         index
             .past_one_shots
-            .retain(|_, guids| guids.is_disjoint(&index.booked_identities));
+            .retain(|_, request| request.guids.is_disjoint(&index.booked_identities));
     }
 
     Ok(index)
@@ -618,20 +676,14 @@ fn load_from_media_subscriptions(
         let channels = subscription_channels(parsed.get("pv:airingChannels"), times.len());
         let times: Vec<_> = times.iter().map(|raw| raw.parse::<i64>().ok()).collect();
         let earliest = now.saturating_sub(86_400);
-        let all_expired = !times.is_empty()
+        let all_past = !times.is_empty()
             && times
                 .iter()
-                .all(|t| t.is_some_and(|time| (1..earliest).contains(&time)));
-        let slots: Vec<_> = times
+                .all(|t| t.is_some_and(|time| (1..now).contains(&time)));
+        let mut slots: Vec<_> = times
             .into_iter()
             .zip(channels)
-            .filter_map(|(raw, channel)| {
-                let time = raw?;
-                if time < earliest {
-                    return None;
-                }
-                Some((time, channel))
-            })
+            .filter_map(|(raw, channel)| Some((raw?, channel)))
             .collect();
 
         let one_shot = parsed.get("pr:oneShot").is_some_and(|v| {
@@ -644,10 +696,19 @@ fn load_from_media_subscriptions(
             ValueRef::Text(bytes) | ValueRef::Blob(bytes) => std::str::from_utf8(bytes).ok(),
             _ => None,
         };
-        let past_id = match row.get_ref(2).map_err(|err| err.to_string())? {
-            ValueRef::Integer(id) if id > 0 && one_shot && all_expired => Some(id),
+        let mut linked_request = match row.get_ref(2).map_err(|err| err.to_string())? {
+            ValueRef::Integer(id) if id > 0 && one_shot && all_past => Some(
+                index
+                    .past_one_shots
+                    .entry(id)
+                    .or_insert_with(|| LinkedRequest {
+                        guids: HashSet::new(),
+                        past_slots: slots.clone(),
+                    }),
+            ),
             _ => None,
         };
+        slots.retain(|(time, _)| *time >= earliest);
         for guid in [parsed.get("hi:guid").and_then(Value::as_str), remote]
             .into_iter()
             .flatten()
@@ -656,12 +717,8 @@ fn load_from_media_subscriptions(
             if !one_shot {
                 index.films.insert(guid.clone());
             }
-            if let Some(id) = past_id {
-                index
-                    .past_one_shots
-                    .entry(id)
-                    .or_default()
-                    .insert(guid.clone());
+            if let Some(request) = &mut linked_request {
+                request.guids.insert(guid.clone());
             }
             for (time, channel) in &slots {
                 index.subscriptions.add(&guid, *time, channel);
@@ -801,14 +858,22 @@ mod tests {
             INSERT INTO media_subscriptions VALUES
               (1, '{"hi:guid":"plex://movie","pr:oneShot":true,"pv:airingTimes":"10,20"}'),
               (2, '{"hi:guid":"plex://started","pr:oneShot":true,"pv:airingTimes":"199940"}'),
-              (3, '{"hi:guid":"plex://malformed","pr:oneShot":true,"pv:airingTimes":"10,bad"}');
+              (3, '{"hi:guid":"plex://malformed","pr:oneShot":true,"pv:airingTimes":"10,bad"}'),
+              (4, '{"hi:guid":"plex://shifted","pr:oneShot":"1","pv:airingTimes":"196400","pv:airingChannels":"skymix%3D011%2520SKYMIX%2520%2528Sky%2520Mix%2529"}');
             INSERT INTO metadata_subscription_desired_items VALUES (1, 'plex%3A%2F%2Fdesired');
         "#,
         )
         .unwrap();
         let now = 200000;
         let linked = |index: &ScheduledIndex, id, guid, title, time| {
-            index.has_linked_past_request(Some(id), Some(guid), title, Some(time))
+            index.has_linked_past_request(
+                Some(id),
+                Some(guid),
+                title,
+                Some(time),
+                None,
+                &GuideChannel::default(),
+            )
         };
         let index = read_scheduled_index(&db, now).unwrap();
         assert!(linked(&index, 1, "plex://desired", None, now));
@@ -818,6 +883,44 @@ mod tests {
         assert!(!linked(&index, 1, "plex://movie", None, now - 1));
         assert!(!linked(&index, 2, "plex://started", None, now + 86400));
         assert!(!linked(&index, 3, "plex://malformed", None, now));
+        let booked_station = GuideChannel::read(&serde_json::json!({
+            "at:channelIdentifier": "skymix",
+            "at:channelVcn": "011"
+        }));
+        let other_station = GuideChannel::read(&serde_json::json!({
+            "at:channelIdentifier": "other",
+            "at:channelVcn": "012"
+        }));
+        let shifted = |end, station: &GuideChannel| {
+            index.has_linked_past_request(
+                Some(4),
+                Some("plex://shifted"),
+                None,
+                Some(now - 1800),
+                end,
+                station,
+            )
+        };
+        assert!(shifted(Some(now + 1), &booked_station));
+        assert!(!shifted(Some(now), &booked_station));
+        assert!(!shifted(None, &booked_station));
+        assert!(!shifted(Some(now + 1), &other_station));
+        assert!(index.has_linked_past_request(
+            Some(4),
+            Some("plex://shifted"),
+            None,
+            203600.into(),
+            None,
+            &booked_station,
+        ));
+        assert!(!index.has_linked_past_request(
+            Some(4),
+            Some("plex://shifted"),
+            None,
+            203600.into(),
+            None,
+            &other_station,
+        ));
 
         db.execute(
             "INSERT INTO media_grabs VALUES (0, ?1)",

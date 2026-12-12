@@ -8,7 +8,12 @@ use std::time::SystemTime;
 pub enum OwnedMsg {
     Info(String),
     Snapshot(String),
-    Scheduled(Result<Box<super::scheduled::ScheduledIndex>, String>),
+    Scheduled {
+        result: Result<Box<super::scheduled::ScheduledIndex>, String>,
+        fallback: bool,
+    },
+    RecordingUpdate(Box<super::scheduled::ScheduledIndex>, u64),
+    RecordingError(String),
     Done(Box<OwnedLibrary>),
     Error(String),
 }
@@ -78,6 +83,7 @@ pub struct PrepItem {
     pub key: String,
     pub cached_path: Option<PathBuf>,
     pub begins_at: Option<i64>,
+    pub ends_at: Option<i64>,
     pub year: Option<i32>,
     pub tags_genre: Option<String>,
     pub channel_call_sign: Option<String>,
@@ -211,6 +217,7 @@ pub struct PosterRow {
     pub url: String,
     pub key: String,
     pub airing: Option<SystemTime>,
+    pub airing_end: Option<SystemTime>,
     pub year: Option<i32>,
     pub channel: Option<String>,
     pub channel_raw: Option<String>,
@@ -254,6 +261,19 @@ pub enum OwnedQuality {
 }
 
 impl PosterRow {
+    pub(super) fn on_air_at(&self, now: SystemTime) -> bool {
+        matches!((self.airing, self.airing_end), (Some(start), Some(end)) if start <= now && now < end)
+    }
+
+    // An open guide can outlive a booking. Expire its badge without another Plex read.
+    pub(super) fn recording_at(&self, now: SystemTime) -> super::scheduled::RecordingStatus {
+        if self.airing_end.is_some_and(|end| end <= now) {
+            super::scheduled::RecordingStatus::None
+        } else {
+            self.scheduled
+        }
+    }
+
     pub(super) fn hd_upgrade(&self) -> bool {
         self.owned
             && self.owned_quality == OwnedQuality::Sd

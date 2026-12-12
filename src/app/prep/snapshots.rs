@@ -196,7 +196,7 @@ pub(super) fn refresh(
                     folder.display()
                 )
             });
-            return Ok(format!("{reason} Keeping the local {} ({}). Choose Refresh owned scan after a new snapshot is available.", installed.description, installed.path.display()));
+            return Ok(format!("{reason} Keeping the local {} ({}). Choose Refresh library database when a new snapshot is available.", installed.description, installed.path.display()));
         }
     }
     let reason = rejected

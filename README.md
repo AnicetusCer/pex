@@ -30,8 +30,8 @@ Because the app is written in Rust, it runs on Windows, Linux, and macOS, and it
 
 - Releases live on the [GitHub Releases page](https://github.com/AnicetusCer/pex/releases); each tagged version includes portable bundles.
 - Use the scripts in `make_portable/` to produce fresh zips before a release; the outputs land in `make_portable/dist/` ready for upload.
-- From the release commit on `main`, run `pwsh ./release_windows.ps1 -Version 1.2.6` on Windows to build, package, tag and publish the Windows bundle.
-- On Linux (including WSL), run `pwsh ./release_linux.ps1 -Version 1.2.6` from the same release commit to publish the Linux bundle. Each script can safely rerun and will add or replace only its platform’s assets.
+- From the release commit on `main`, run `pwsh ./release_windows.ps1 -Version 1.2.7` on Windows to build, package, tag and publish the Windows bundle.
+- On Linux (including WSL), run `pwsh ./release_linux.ps1 -Version 1.2.7` from the same release commit to publish the Linux bundle. Each script can safely rerun and will add or replace only its platform’s assets.
 - Release helpers also upload `checksums-<platform>-<tag>.txt` so each zip can be verified after download.
 - Generated binaries are not checked into git; attach them to the corresponding GitHub release instead.
 
@@ -48,8 +48,8 @@ Verify the zip against the published checksum file before running.
 ### Windows (PowerShell)
 
 ```powershell
-$zip = "pex-portable-windows-x86_64-v1.2.6.zip"
-$checksums = "checksums-windows-x86_64-v1.2.6.txt"
+$zip = "pex-portable-windows-x86_64-v1.2.7.zip"
+$checksums = "checksums-windows-x86_64-v1.2.7.txt"
 
 $line = Get-Content $checksums | Where-Object { $_ -like "*`*$zip" } | Select-Object -First 1
 if (-not $line) { throw "No checksum entry found for $zip" }
@@ -62,7 +62,7 @@ if ($expected -eq $actual) { "OK: checksum matches." } else { "ERROR: checksum m
 ### Linux
 
 ```bash
-sha256sum -c checksums-linux-x86_64-v1.2.6.txt
+sha256sum -c checksums-linux-x86_64-v1.2.7.txt
 ```
 
 Expected output: `...zip: OK`
@@ -155,7 +155,11 @@ For a portable download, extract into a writable folder and launch `pex.exe` on 
 
 Choose **Set up ratings…** on **Connect to Plex**, or click **⭐ Rating** in a film’s details. If you need a key, the **TMDb ratings key** window accepts it in a masked field. **Save key** stores the key in your active config and resumes a lookup started from film details. Use **Advanced → Ratings key…** at any time to replace the key or select **Remove key**. **Cancel** closes the window without saving. The portable ZIP preserves your saved `pex-config.json` on upgrade.
 
-A live owned refresh checks the library and its write-ahead log (WAL) twice before transferring them. If they look stable, PEX copies them once, checks for changes and validates them locally. If Plex is busy, PEX keeps its usable local mirror. When there is no usable mirror, it can use an existing completed dated backup alongside the library. The guide shows the source and date used for owned and recording badges, and offers **Retry owned scan**.
+In **Live library** mode, use **Advanced → Refresh recordings** after booking or cancelling a recording. PEX reads the schedule pages and committed log entries from the selected folder. It also checks the schedule when starting with a recent library copy. If the pages have moved, the manual command can refresh the whole library automatically.
+
+If the share is temporarily unavailable or the schedule exceeds the quick read limit, PEX keeps the existing badges and shows an explanation in **Advanced**. Retry once the share is available or choose **Refresh library database** for a larger update.
+
+Choose **Advanced → Refresh library database** to update films and recording badges. Open **Recent activity** in the same panel to see refresh details. PEX reuses a verified local base when the source still matches, reads committed changes from the SQLite write-ahead log (WAL), and validates the result locally. Changes to the main database or a WAL reset can require another full database read. If Plex is busy, PEX keeps its usable local mirror or looks for a completed dated backup.
 
 If completed backups already exist, choose **Completed snapshots** in **Connect to Plex** and select their folder. PEX checks for a newer backup on refresh and reuses its validated local mirror when the backup is unchanged. Both modes need only read access to a local directory or mounted/network share. [Portable setup instructions](make_portable/README.md#refresh-from-completed-snapshots)
 
@@ -177,7 +181,7 @@ Pex reads config in this order: `PEX_CONFIG` (if set), `pex-config.json` next to
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `plex_epg_db_source` | string or `null` | `null` | When set, Pex copies the live Plex EPG SQLite file into `db/plex_epg.db` no more than once every 24 hours. Leave unset if you manage `db/plex_epg.db` yourself. |
-| `plex_library_db_source` | string or `null` | `null` | Live Plex library used for `db/plex_library.db`. PEX refreshes the mirror on a 24-hour cadence or when you choose **Refresh owned scan**. Leave unset if you manage the local mirror yourself. |
+| `plex_library_db_source` | string or `null` | `null` | Live Plex library used for `db/plex_library.db`. PEX refreshes the mirror on a 24-hour cadence or when you choose **Advanced → Refresh library database**. Leave unset if you manage the local mirror yourself. |
 | `library_snapshot_dir` | string or `null` | `null` | Use existing completed library backups from this directory for owned/recording badges. The live library path can stay configured. |
 | `guide_only` | boolean | `false` | Skip owned scanning and recording badges, including a manually supplied local library. |
 | `cache_dir` | string or `null` | `.pex_cache` | Root folder for poster caches, owned sidecars, and UI prefs. |
@@ -237,7 +241,8 @@ Map the server path to a readable client path when PEX runs on another machine. 
 - `db/plex_epg.db` — working copy of the Plex EPG database (plus WAL/SHM files
   created on demand).
 - `db/plex_library.db` — optional working copy of Plex’s library database, populated from the selected live library or snapshot folder.
-- Recording badges use the local library snapshot (`db/plex_library.db`) and the guide’s airing and subscription details. **Advanced → Refresh owned scan** refreshes the badges. On upgrade from the live DVR preview, PEX removes its saved server address and token from the active, writable config on launch.
+- `db/plex_library.db-pex-base` — an optional cache of the original database bytes for incremental refreshes. Allow about one additional library database of local space plus temporary working space.
+- Recording badges use the guide and the latest schedule read in this session. An offline launch uses the saved library copy. On upgrade from the live DVR preview, PEX removes its saved server address and token from the active, writable config on launch.
 - `.pex_cache/` — posters, channel icons, owned sidecars, and UI
   preference files. Poster images older than 14 days are pruned automatically
   on startup.
@@ -255,7 +260,7 @@ Map the server path to a readable client path when PEX runs on another machine. 
 4. Start browsing when the listings appear. Posters load in the background and library badges update when the owned scan finishes.
 
 ### Daily usage
-- Choose your day range and filters. Each film gets one card showing its next matching airing, or the most recent matching airing when all have started. Films with the same title but different release years can have separate cards.
+- Choose your day range and filters. Each film gets one card. A showing with a recording badge stays on the card while it airs. Otherwise PEX shows the next matching airing or, if all have started, the most recent one. Films with the same title but different release years can have separate cards.
 - Select a film and expand **Other showings (N)** in its details. Each additional showing that matches your filters lists its UTC airtime, channel and recording status when applicable. For **Airing HD** and **Airing SD**, PEX checks analysed dimensions, reported resolution and the channel. A named channel defaults to SD when no HD designation or resolution is available. An unidentified showing with no resolution, or one with conflicting quality labels, has no quality label.
 - **HD only** shows HD airings. **HD ↑** marks an HD airing when every matching library copy is SD. For a recording with missing file dimensions, PEX can use the stored resolution or the channel recorded on that copy. An unclassified copy shows **Owned**.
 - **Owned Details** gives priority to a matching Plex identifier, then a title and exact year. When the best title matches are one year earlier and one year later, both are listed with their Plex file paths.
@@ -263,7 +268,7 @@ Map the server path to a readable client path when PEX runs on another machine. 
   day whether the respective database copy needs refreshing.
 
 ### Keeping the owned cache fresh
-- Use **Advanced ▸ Refresh owned scan** after adding/removing many files.
+- Choose **Advanced → Refresh library database** after adding or removing films.
 - PEX associates saved badges with their live library. When you switch libraries, the first successful scan fills in its badges. After an upgrade, the next scan updates older badges using the recording’s resolution and source channel.
 
 ### Poster cache maintenance
@@ -280,12 +285,12 @@ producing a self-contained ZIP using the provided PowerShell/Bash scripts.
 - **Status bar stuck on Stage 2/4 (DB copy):** verify the `plex_epg_db_source` and
   `plex_library_db_source` paths are reachable and readable.
 - **Owned scan never completes:** check the Advanced panel for the latest message. In snapshot mode, verify that the client can read the selected folder and that it contains a completed library backup. In live mode, verify the configured library path.
-- If a **REC** badge is missing, check **Other showings** for the scheduled slot. After a new recording request, choose **Advanced → Refresh owned scan**. Badges reflect the date of the library snapshot used. When a one-off request only lists a past airtime, **Film REC** can still appear if the guide and library link the same request to that film. Plex’s **Live TV & DVR → DVR Schedule** shows the current recording time.
+- If a **REC** badge is missing, check **Other showings** for the scheduled slot. Choose **Advanced → Refresh recordings** for a live library, or **Advanced → Refresh library database** after a new completed snapshot becomes available. When a one-off request lists an old airtime, PEX keeps **Film REC** through the current showing if the guide and library still link the request to the film. **On air now** refers to the guide times. Check **Live TV & DVR → DVR Schedule** in Plex to verify the recording.
 - If a NAS disconnects, choose **Advanced → Refresh path status** to check the configured sources, local mirrors and cache. You can use the guide while PEX checks the paths in the background.
 - **Missing posters:** confirm outbound network access to the artwork URLs and
   that the cache directory is writable. Pex prunes posters older than 14 days
   automatically, so re-open the app after a while to fetch fresh artwork.
-- **HD badge looks wrong:** rescan the owned library from **Advanced ▸ Refresh owned scan** after updating your Plex library database.
+- If an **HD** badge looks wrong, update the library in Plex and choose **Advanced → Refresh library database**.
 - **Logging:** set `log_level` to `debug` and relaunch to capture richer logs in
   the console.
 

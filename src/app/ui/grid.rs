@@ -1,4 +1,5 @@
 // src/app/ui/grid.rs
+use crate::app::scheduled::RecordingStatus;
 use crate::app::types::AiringQuality;
 use eframe::egui as eg;
 
@@ -31,6 +32,58 @@ fn draw_corner_badge(p: &eframe::egui::Painter, rect: eg::Rect, label: &str) {
     );
 }
 
+// Both the guide card and the larger preview use the same recording badge.
+// Return whether the badge needs the extra width for a film or alternate showing.
+pub(crate) fn draw_recording_badge(
+    ui: &mut eg::Ui,
+    id: eg::Id,
+    poster: eg::Rect,
+    recording: RecordingStatus,
+    other: RecordingStatus,
+    on_air: bool,
+) -> bool {
+    use RecordingStatus::*;
+    let (label, tooltip) = match recording.max(other) {
+        None => return false,
+        Exact if recording == Exact => ("REC", "Scheduled to record this showing"),
+        Exact => (
+            "Other REC",
+            "A different showing of this film is scheduled to record",
+        ),
+        Slot if recording == Slot => ("REC?", "Recording scheduled, channel unconfirmed"),
+        Slot => (
+            "Other REC",
+            "Another showing is booked, but its channel is unconfirmed",
+        ),
+        Film if recording == Film && on_air => {
+            ("Film REC", "On air now · Recording requested for this film")
+        }
+        Film => ("Film REC", "Recording requested for this film"),
+    };
+    let wide = label.len() > 4;
+    let rect = eg::Rect::from_min_size(
+        poster.left_top() + eg::vec2(6.0, 6.0),
+        eg::vec2(if wide { 76.0 } else { 44.0 }, 22.0),
+    );
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, eg::Color32::from_rgb(200, 40, 40));
+    p.rect_stroke(
+        rect,
+        6.0,
+        eg::Stroke::new(1.0, eg::Color32::from_rgb(140, 16, 16)),
+    );
+    p.text(
+        rect.center(),
+        eg::Align2::CENTER_CENTER,
+        label,
+        eg::FontId::monospace(13.0),
+        eg::Color32::WHITE,
+    );
+    ui.interact(rect, id.with("rec"), eg::Sense::hover())
+        .on_hover_text(tooltip);
+    wide
+}
+
 impl crate::app::PexApp {
     pub(crate) fn ui_render_grouped_grid(
         &mut self,
@@ -40,7 +93,8 @@ impl crate::app::PexApp {
     ) {
         self.handle_keyboard_navigation(ctx);
 
-        let guide = self.filtered_guide();
+        let now = std::time::SystemTime::now();
+        let guide = self.filtered_guide_at(now);
         let groups = guide.days;
         self.sync_selection_with_groups(&groups);
         self.grid_rows.clear();
@@ -65,8 +119,12 @@ impl crate::app::PexApp {
                     ui.heading(crate::app::utils::format_day_label(bucket));
                     ui.add_space(4.0);
 
-                    // Columns + centering (use local module constants directly)
-                    let avail = ui.available_width();
+                    // An oversized widget can expand the layout beyond the view.
+                    // Keep all columns in the visible area beside Details.
+                    let avail = ui
+                        .available_rect_before_wrap()
+                        .intersect(ui.clip_rect())
+                        .width();
                     let cols = ((avail + H_SPACING) / (card_w + H_SPACING))
                         .floor()
                         .max(1.0) as usize;
@@ -83,7 +141,8 @@ impl crate::app::PexApp {
                                 // Wrapped captions can grow beyond card_h. Reserve the exact
                                 // measured bounds so scrolling and keyboard targets stay stable.
                                 let measured = self.grid_card_sizes[idx];
-                                let bounds = eg::Rect::from_min_size(ui.next_widget_position(), measured);
+                                let bounds =
+                                    eg::Rect::from_min_size(ui.next_widget_position(), measured);
                                 if measured != eg::Vec2::ZERO
                                     && !screen_reader
                                     && self.scroll_to_idx != Some(idx)
@@ -106,7 +165,10 @@ impl crate::app::PexApp {
                                         }
 
                                         // opportunistic upload
-                                        if uploads_left > 0 && ui.is_rect_visible(rect) && self.try_lazy_upload_row(ctx, idx) {
+                                        if uploads_left > 0
+                                            && ui.is_rect_visible(rect)
+                                            && self.try_lazy_upload_row(ctx, idx)
+                                        {
                                             uploads_left -= 1;
                                         }
 
@@ -148,77 +210,46 @@ impl crate::app::PexApp {
                                                 );
                                             }
 
-                                            use crate::app::scheduled::RecordingStatus;
-                                            let other = guide.scheduled_elsewhere.get(&idx).copied().unwrap_or_default();
-                                            let badge = match row.scheduled.max(other) {
-                                                RecordingStatus::Exact if row.scheduled == RecordingStatus::Exact => Some(("REC", "Scheduled to record this showing")),
-                                                RecordingStatus::Exact => Some(("Other REC", "A different showing of this film is scheduled to record")),
-                                                RecordingStatus::Slot if row.scheduled == RecordingStatus::Slot => Some(("REC?", "Recording scheduled; channel unconfirmed")),
-                                                RecordingStatus::Slot => Some(("Other REC", "Another showing is booked, but its channel is unconfirmed")),
-                                                RecordingStatus::Film => Some(("Film REC", "Recording requested for this film")),
-                                                RecordingStatus::None => None,
-                                            };
-                                            if let Some((label, tooltip)) = badge {
-                                                let pad = 6.0;
-                                                let size = eg::vec2(if label.len() <= 4 { 44.0 } else { 76.0 }, 22.0);
-                                                let rec_rect = eg::Rect::from_min_size(
-                                                    eg::pos2(
-                                                        poster_rect.left() + pad,
-                                                        poster_rect.top() + pad,
-                                                    ),
-                                                    size,
-                                                );
-                                                let fill = eg::Color32::from_rgb(200, 40, 40);
-                                                let stroke = eg::Color32::from_rgb(140, 16, 16);
-                                                ui.painter().rect_filled(
-                                                    rec_rect,
-                                                    eg::Rounding::same(6.0),
-                                                    fill,
-                                                );
-                                                ui.painter().rect_stroke(
-                                                    rec_rect,
-                                                    eg::Rounding::same(6.0),
-                                                    eg::Stroke::new(1.0, stroke),
-                                                );
-                                                ui.painter().text(
-                                                    rec_rect.center(),
-                                                    eg::Align2::CENTER_CENTER,
-                                                    label,
-                                                    eg::FontId::monospace(13.0),
-                                                    eg::Color32::WHITE,
-                                                );
-                                                ui.interact(rec_rect, id.with("rec"), eg::Sense::hover()).on_hover_text(
-                                                    tooltip
-                                                );
-                                            }
-
-                                            // --- Compute statuses (needed for badges & dimming) ---
-                                            let broadcast_hd = row.airing_quality == AiringQuality::Hd;
                                             let better_hd_available = row.hd_upgrade();
-
-                                            // Corner badge: show only for HD airings; SD gets no symbol
-                                            if better_hd_available {
-                                                draw_corner_badge(
-                                                    ui.painter(),
-                                                    poster_rect,
-                                                    "HD ↑",
-                                                );
-                                            } else if broadcast_hd {
-                                                draw_corner_badge(ui.painter(), poster_rect, "HD");
-                                            }
-
-                                            // Dim overlay: do NOT dim if there's an HD upgrade airing
-                                            let should_dim =
-                                                row.owned && self.dim_owned && !better_hd_available;
-                                            if should_dim {
-                                                let a = (self.dim_strength_ui.clamp(0.10, 0.90)
+                                            if row.owned && self.dim_owned && !better_hd_available {
+                                                let alpha = (self.dim_strength_ui.clamp(0.10, 0.90)
                                                     * 255.0)
                                                     as u8;
-                                                let overlay_rect = poster_rect.expand(0.5);
                                                 ui.painter().rect_filled(
-                                                    overlay_rect,
+                                                    poster_rect.expand(0.5),
                                                     eg::Rounding::ZERO,
-                                                    eg::Color32::from_black_alpha(a),
+                                                    eg::Color32::from_black_alpha(alpha),
+                                                );
+                                            }
+
+                                            let other = guide
+                                                .scheduled_elsewhere
+                                                .get(&idx)
+                                                .copied()
+                                                .unwrap_or_default();
+                                            let wide_badge = draw_recording_badge(
+                                                ui,
+                                                id,
+                                                poster_rect,
+                                                row.recording_at(now),
+                                                other,
+                                                row.on_air_at(now),
+                                            );
+                                            if row.airing_quality == AiringQuality::Hd {
+                                                let label = if better_hd_available {
+                                                    "HD ↑"
+                                                } else {
+                                                    "HD"
+                                                };
+                                                let offset = if wide_badge && card_w < 140.0 {
+                                                    26.0
+                                                } else {
+                                                    0.0
+                                                };
+                                                draw_corner_badge(
+                                                    ui.painter(),
+                                                    poster_rect.translate(eg::vec2(0.0, offset)),
+                                                    label,
                                                 );
                                             }
 

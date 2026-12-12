@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use tracing::warn;
 
+use super::{LibrarySource, Scan};
 use crate::app::cache;
+use crate::app::prep::{read_live_recordings, RecordingReadError, ScheduleSource};
+use crate::app::scheduled::ScheduledIndex;
 use crate::app::types::{
     AiringQuality, OwnedCandidate, OwnedCandidates, OwnedField, OwnedLibrary, OwnedMovie, OwnedMsg,
     OwnedQuality,
@@ -17,16 +20,58 @@ use crate::config::local_library_db_path;
 
 pub struct OwnedScanPlex;
 
+/// Return true if the recording request is complete. A warm launch can
+/// always use the local mirror, but only an obsolete map warrants a full copy.
+fn handle_recording_read(
+    tx: &Sender<OwnedMsg>,
+    scan: Scan,
+    result: Result<(ScheduledIndex, u64), RecordingReadError>,
+) -> bool {
+    let reason = match result {
+        Ok((index, bytes)) => {
+            let _ = tx.send(OwnedMsg::RecordingUpdate(Box::new(index), bytes));
+            return true;
+        }
+        Err(RecordingReadError::Unavailable(error)) if scan == Scan::Recordings => {
+            let action = if error.kind() == std::io::ErrorKind::FileTooLarge {
+                "Choose Refresh library database for a full update."
+            } else {
+                "Try Refresh recordings again when Plex is available."
+            };
+            let _ = tx.send(OwnedMsg::RecordingError(format!(
+                "Could not update recording badges ({error}). {action}"
+            )));
+            return true;
+        }
+        Err(RecordingReadError::Unavailable(error)) => error.to_string(),
+        Err(RecordingReadError::Layout(reason)) => reason,
+    };
+    let _ = tx.send(OwnedMsg::Info(format!(
+        "Selective recording read unavailable ({reason})."
+    )));
+    false
+}
+
 impl OwnedScanPlex {
     pub(super) fn spawn_scan(
         tx: Sender<OwnedMsg>,
-        force_copy: bool,
+        scan: Scan,
         source: super::LibrarySource,
         configured_databases: Vec<std::path::PathBuf>,
     ) {
         thread::spawn(move || {
             use OwnedMsg::{Done, Error, Info};
 
+            let try_recordings = || {
+                let LibrarySource::Live(path) = &source else {
+                    return false;
+                };
+                let _ = tx.send(Info("Reading recording schedules from Plex…".into()));
+                handle_recording_read(&tx, scan, read_live_recordings(path))
+            };
+            if scan == Scan::Recordings && try_recordings() {
+                return;
+            }
             let _ = tx.send(Info(
                 "Stage 3/4 - Loading owned titles from Plex library database.".into(),
             ));
@@ -34,26 +79,29 @@ impl OwnedScanPlex {
             let db_path = local_library_db_path();
             // Refresh and read the same mirror on one worker. The UI remains
             // usable during a slow NAS copy, including an explicit refresh.
-            let snapshot = match crate::app::prep::sync_library_db_from_source(
+            let (snapshot, schedule_source) = match crate::app::prep::sync_library_db_from_source(
                 &source,
                 &configured_databases,
-                force_copy,
+                scan != Scan::Startup,
                 |s| {
                     let _ = tx.send(Info(s));
                 },
             ) {
-                Ok(message) => {
+                Ok((message, schedule_source)) => {
                     let _ = tx.send(OwnedMsg::Snapshot(message.clone()));
-                    message
+                    (message, schedule_source)
                 }
                 Err(err) => {
                     let _ = tx.send(Error(err));
                     return;
                 }
             };
-            let _ = tx.send(OwnedMsg::Scheduled(
-                crate::app::scheduled::load_scheduled_index().map(Box::new),
-            ));
+            if !matches!(schedule_source, ScheduleSource::CheckLive) || !try_recordings() {
+                let _ = tx.send(OwnedMsg::Scheduled {
+                    result: crate::app::scheduled::load_scheduled_index().map(Box::new),
+                    fallback: matches!(schedule_source, ScheduleSource::Fallback),
+                });
+            }
             let conn = match Connection::open_with_flags(
                 &db_path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -334,6 +382,36 @@ fn recording_quality(resolution: Option<&str>, extra_data: Option<&[u8]>) -> Own
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn manual_recording_failures_only_trigger_a_full_read_for_a_stale_map() {
+        use std::io::ErrorKind;
+        let (tx, rx) = std::sync::mpsc::channel();
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::WouldBlock,
+            ErrorKind::InvalidData,
+            ErrorKind::FileTooLarge,
+        ] {
+            let unavailable = || Err(RecordingReadError::Unavailable(kind.into()));
+            assert!(handle_recording_read(&tx, Scan::Recordings, unavailable()));
+            let OwnedMsg::RecordingError(message) = rx.try_recv().unwrap() else {
+                panic!("expected recording feedback without a library refresh");
+            };
+            assert_eq!(
+                message.contains("Refresh library database"),
+                kind == ErrorKind::FileTooLarge
+            );
+            assert!(!handle_recording_read(&tx, Scan::Startup, unavailable()));
+            assert!(matches!(rx.try_recv(), Ok(OwnedMsg::Info(_))));
+        }
+        assert!(!handle_recording_read(
+            &tx,
+            Scan::Recordings,
+            Err(RecordingReadError::Layout("moved".into()))
+        ));
+        assert!(matches!(rx.try_recv(), Ok(OwnedMsg::Info(_))));
+    }
 
     pub(in crate::app::owned) fn library(films: &[(&str, Option<i32>)]) -> OwnedLibrary {
         let entries = films

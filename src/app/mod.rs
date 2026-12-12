@@ -163,6 +163,7 @@ pub struct PexApp {
     advanced_feedback: Option<String>,
     connection: setup::ConnectionSetup,
     owned_notice: Option<String>,
+    recording_notice: Option<String>,
     setup_checked: bool,
     setup_errors: Vec<String>,
     setup_warnings: Vec<String>,
@@ -267,6 +268,7 @@ impl Default for PexApp {
             advanced_feedback: None,
             connection: setup::ConnectionSetup::from_config(cfg),
             owned_notice: None,
+            recording_notice: None,
             setup_checked: false,
             setup_errors: Vec::new(),
             setup_warnings: Vec::new(),
@@ -1013,24 +1015,6 @@ impl PexApp {
         eg::CentralPanel::default().show(ctx, |ui| {
             // Top bar (range/search/sort/workers/owned)
             self.ui_render_topbar(ui);
-            if let Some(notice) = self.owned_notice.clone() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(notice);
-                    if self.owned_scan_available
-                        && ui
-                            .add_enabled(
-                                !self.owned_scan_in_progress,
-                                eg::Button::new("Retry owned scan"),
-                            )
-                            .clicked()
-                    {
-                        self.refresh_owned_scan();
-                    }
-                });
-            }
-            for warning in &self.setup_warnings {
-                ui.label(warning);
-            }
 
             // Channel & genre filter popups (separate windows)
             self.ui_render_channel_filter_popup(ctx);

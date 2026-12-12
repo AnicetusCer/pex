@@ -13,6 +13,13 @@ pub(super) mod title_cache;
 pub(super) use title_cache::LibrarySource;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    Startup,
+    Refresh,
+    Recordings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MatchMethod {
     Id,
     ExactYear,
@@ -147,6 +154,18 @@ fn lookup<'a>(
 impl crate::app::PexApp {
     /// Kick off a non-blocking owned scan against the Plex library database.
     pub(crate) fn start_owned_scan(&mut self, force_copy: bool) {
+        self.start_scan(if force_copy {
+            Scan::Refresh
+        } else {
+            Scan::Startup
+        });
+    }
+
+    pub(super) fn refresh_recordings(&mut self) {
+        self.start_scan(Scan::Recordings);
+    }
+
+    fn start_scan(&mut self, mut scan: Scan) {
         if self.owned_scan_in_progress {
             return;
         }
@@ -158,9 +177,11 @@ impl crate::app::PexApp {
             None => false,
         };
         if source != self.owned_source || !available {
+            scan = Scan::Refresh;
             self.owned_source.clone_from(&source);
             self.owned_preload = None;
             self.owned_library = None;
+            self.recording_notice = None;
             self.scheduled_index = None;
             self.apply_owned_flags();
             self.apply_scheduled_flags();
@@ -171,18 +192,21 @@ impl crate::app::PexApp {
             return;
         };
         self.owned_scan_available = true;
-        self.owned_notice = None;
+        if scan != Scan::Recordings {
+            self.owned_notice = None;
+        }
         let (tx, rx) = std::sync::mpsc::channel::<OwnedMsg>();
         self.owned_rx = Some(rx);
 
         self.owned_scan_in_progress = true;
 
-        self.record_owned_message(
-            "Stage 3/4 - Loading owned titles from the Plex library database.",
-        );
-        self.set_status(
-            "Stage 3/4 - Loading owned titles from Plex (marks Owned titles and HD upgrades).",
-        );
+        if scan == Scan::Recordings {
+            self.set_status("Refreshing recording schedules…");
+        } else {
+            self.set_status(
+                "Stage 3/4 - Loading owned titles from Plex (marks Owned titles and HD upgrades).",
+            );
+        }
         // Live mode already checks its own source inside recover_library.
         let snapshot_live_path = cfg
             .plex_library_db_source
@@ -192,7 +216,7 @@ impl crate::app::PexApp {
             .into_iter()
             .chain(snapshot_live_path)
             .collect();
-        OwnedScanPlex::spawn_scan(tx, force_copy, source, databases);
+        OwnedScanPlex::spawn_scan(tx, scan, source, databases);
     }
 
     /// Apply owned flags, clearing them when the scan is disabled or unavailable.
@@ -238,7 +262,7 @@ impl crate::app::PexApp {
             ui.label(if self.owned_scan_in_progress {
                 "This badge comes from the saved title list. The current scan will look up the Plex file."
             } else {
-                "This badge comes from the saved title list. Choose Refresh owned scan in Advanced to look up the Plex file."
+                "This badge comes from the saved title list. Choose Advanced → Refresh library database to look up the Plex file."
             });
             return;
         };
@@ -277,9 +301,6 @@ impl crate::app::PexApp {
             if ui.small_button("Copy file path").clicked() {
                 ui.output_mut(|o| o.copied_text = movie.path.clone());
             }
-        }
-        if let Some(snapshot) = &library.snapshot {
-            ui.weak(snapshot);
         }
     }
 
@@ -501,7 +522,32 @@ impl crate::app::PexApp {
                     self.owned_scan_in_progress = true;
                     self.set_status(s);
                 }
-                OwnedMsg::Scheduled(result) => {
+                OwnedMsg::RecordingError(message) => {
+                    // Leave the last schedule and its refresh time intact.
+                    self.advanced_feedback = Some(message.clone());
+                    self.record_owned_message(message.clone());
+                    self.set_status(message);
+                }
+                OwnedMsg::RecordingUpdate(index, bytes) => {
+                    let message = format!(
+                        "Recordings refreshed at {} ({:.2} MB used).",
+                        chrono::Local::now().format("%H:%M:%S"),
+                        bytes as f64 / 1e6
+                    );
+                    self.recording_notice = Some(message.clone());
+                    self.record_owned_message(message.clone());
+                    self.set_status(message);
+                    self.scheduled_index = (!index.is_empty()).then_some(index);
+                    self.apply_scheduled_flags();
+                    self.mark_dirty();
+                }
+                OwnedMsg::Scheduled { result, fallback } => {
+                    // A failed library refresh can return an older local mirror.
+                    // Keep even an empty live result (all bookings cancelled).
+                    if fallback && self.recording_notice.is_some() {
+                        continue;
+                    }
+                    self.recording_notice = None;
                     self.scheduled_index = match result {
                         Ok(index) => (!index.is_empty()).then_some(index),
                         Err(err) => {

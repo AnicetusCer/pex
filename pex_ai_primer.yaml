@@ -25,8 +25,8 @@ project:
     - "Multi-stage caching: poster resize/store, channel icon prefetch, owned sidecars mirrored from Plex."
     - "Detail panel shows channel badge, day+time stamp (`Sunday 12th 05:00 UTC`), synopsis, ratings, owned metadata."
     - "Top bar controls: day-range windows, substring search, channel/genre include filters, HD-only toggle, owned dim/hide."
-    - "Advanced menu: clear/prune poster cache, refresh owned scan, backup/restore UI prefs."
-    - "DVR badges use the library snapshot. REC and Other REC identify confirmed showings, REC? an unresolved channel, and Film REC a film-level request."
+    - "Advanced contains Refresh library database, Refresh recordings (live only), recent activity, poster cache controls and UI preference backups."
+    - "DVR badges use the latest available schedule. REC and Other REC identify matched bookings, REC? an unresolved channel, and Film REC a film-level request."
   binaries:
     - pex (GUI)
     - db_explorer (CLI helper in epg_explorer_tool/)
@@ -98,7 +98,7 @@ runtime_model:
     - Prep thread: app::prep::spawn_poster_prep(tx).
     - Owned-scan thread: reads the local Plex mirror and records matching files, quality and modification times. Live scans cache title qualities with their source.
     - Prefetch pool (N = worker_count_ui): shared reqwest::blocking::Client (keep-alive + HTTP/2 via rustls).
-    - Scheduled loader: read of the local mirror on the owned worker after library refresh (`app::scheduled::load_scheduled_index`).
+    - Scheduled loader: read the mirror after a library refresh or use a validated temporary database for live schedule checks on the owned worker.
   messages:
     - PrepMsg:
         - Info(String)
@@ -218,6 +218,7 @@ ui:
     - search: "substring on title"
   badges:
     - "REC or Other REC: displayed or alternate airing is scheduled. REC?: channel unresolved. Film REC: film-level request with no identified airing."
+    - "When the original airing is absent, a one-off request can still match by subscription ID, film GUID and station. Prefer a booked airing while it is on air and expire its badge at ends_at, falling back to duration in milliseconds. On air now describes the guide interval only."
     - channel filter:
         state: "selected_channels: BTreeSet<String> (raw call signs)"
         behavior:
@@ -290,7 +291,8 @@ ratings:
 
 advanced_controls:
   - Poster cache: clear, prune to limit, or light refresh for stale files
-  - Owned cache: manual refresh checks the live library and WAL for changes before copying them and rebuilding the owned index
+  - Owned cache: refresh reuses a verified raw database base when possible, captures committed WAL frames and validates the local mirror before rebuilding the owned index
+  - Recording refresh: verify fresh schedule pages using the matching mirror as a map. On a manual request refresh the library if the map is obsolete, and preserve badges on temporary errors or size limits.
   - UI prefs: backup / restore latest snapshot
   - "Refresh path status checks config, sources, mirrors and cache on a worker. Advanced shows the results and the TMDb key state."
 

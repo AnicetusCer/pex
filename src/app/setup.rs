@@ -716,7 +716,7 @@ mod tests {
                     .owned_notice
                     .as_ref()
                     .unwrap()
-                    .contains("Retry owned scan"));
+                    .contains("Refresh library database"));
                 assert!(!config::local_library_db_path().exists());
                 assert!(!app.owned_scan_in_progress);
             }

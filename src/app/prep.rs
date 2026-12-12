@@ -1,6 +1,9 @@
 // src/app/prep.rs
+mod live;
+mod recordings;
 mod snapshots;
 mod source_guard;
+mod wal;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -119,13 +122,15 @@ fn read_guide_airings(
     let width = analyzed_dimension("width");
     let height = analyzed_dimension("height");
     let resolution = optional_column(&media, "mi", "video_resolution");
+    let ends_at = optional_column(&media, "mi", "ends_at");
+    let duration = optional_column(&media, "mi", "duration");
     let extra_data = optional_column(&media, "mi", "extra_data");
     let metadata_extra = optional_column(&metadata, "m", "extra_data");
     let sql = format!(
         "SELECT m.id, m.title, mi.begins_at, m.year, m.guid, m.tags_genre,
         {extra_data}, m.summary, m.audience_rating, m.rating, {preferred}, {secondary},
         {width} AS airing_width, {height} AS airing_height, CAST({resolution} AS TEXT) AS airing_resolution,
-        {metadata_extra} AS movie_metadata
+        {metadata_extra} AS movie_metadata, {ends_at} AS airing_end, {duration} AS duration_ms
         FROM metadata_items m JOIN media_items mi ON mi.metadata_item_id = m.id
         WHERE m.metadata_type = 1 AND mi.begins_at >= 0 AND trim(m.title) <> ''
         ORDER BY mi.begins_at, m.id, mi.id"
@@ -182,6 +187,15 @@ fn read_guide_airings(
             channel.call_sign.as_deref(),
             channel.title.as_deref(),
         );
+        // Guide timestamps are Unix seconds. Older guides can supply just a duration in ms.
+        let ends_at = row
+            .get::<_, i64>("airing_end")
+            .ok()
+            .filter(|&end| end > begins_at)
+            .or_else(|| {
+                let ms = row.get::<_, i64>("duration_ms").ok().filter(|&ms| ms > 0)?;
+                begins_at.checked_add(1 + (ms - 1) / 1000)
+            });
         list.push(PrepItem {
             airing_quality,
             film_key,
@@ -195,6 +209,7 @@ fn read_guide_airings(
             key,
             cached_path: None,
             begins_at: Some(begins_at),
+            ends_at,
             year,
             guid,
             tags_genre: row.get(5).ok(),
@@ -282,30 +297,17 @@ fn source_state(src: &Path) -> io::Result<(FileState, Option<FileState>)> {
     Ok((main, wal))
 }
 
-const COPY_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
-
-fn copy_contents(
-    src: &Path,
-    dst: &Path,
-    mut remaining: u64,
-    mut after_chunk: impl FnMut(u64) -> io::Result<()>,
-) -> io::Result<()> {
+fn copy_contents(src: &Path, dst: &Path, length: u64) -> io::Result<()> {
     // Keep the staging files writable when the NAS files are read-only.
-    let mut input = fs::File::open(src)?;
+    let input = fs::File::open(src)?;
     let mut output = fs::File::create(dst)?;
     // Copy only the length captured before the transfer. A writer can keep
     // appending to its WAL faster than a client can read it over a slow share.
-    while remaining > 0 {
-        let amount = remaining.min(COPY_CHUNK_BYTES);
-        let copied = io::copy(&mut input.by_ref().take(amount), &mut output)?;
-        if copied != amount {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("{} became shorter during copy", src.display()),
-            ));
-        }
-        remaining -= copied;
-        after_chunk(copied)?;
+    if io::copy(&mut input.take(length), &mut output)? != length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("{} became shorter during copy", src.display()),
+        ));
     }
     Ok(())
 }
@@ -429,36 +431,8 @@ fn copy_with_origin(
     completed_backup: bool,
     origin: &MirrorOrigin,
 ) -> io::Result<FileState> {
-    copy_snapshot_with_hooks(
-        src,
-        dst,
-        origin,
-        completed_backup,
-        || std::thread::sleep(Duration::from_millis(250)),
-        || {},
-    )
-}
-
-fn copy_snapshot_with_hooks(
-    src: &Path,
-    dst: &Path,
-    origin: &MirrorOrigin,
-    completed_backup: bool,
-    wait_for_quiet: impl FnOnce(),
-    after_copy: impl FnOnce(),
-) -> io::Result<FileState> {
-    let library = !matches!(origin, MirrorOrigin::Guide(_));
     source_guard::check(dst, [src])?;
     let before = source_state(src)?;
-    let live_library = library && !completed_backup;
-    if live_library {
-        wait_for_quiet();
-        if before != source_state(src)? {
-            return Err(io::Error::other(
-                "live library changed before transfer; skipped the full copy",
-            ));
-        }
-    }
     if completed_backup && before.1.as_ref().is_some_and(|wal| wal.len > 0) {
         return Err(io::Error::other("backup still has an active WAL"));
     }
@@ -467,39 +441,30 @@ fn copy_snapshot_with_hooks(
     let scratch = tempfile::tempdir_in(parent)?;
     let staged = tempfile::NamedTempFile::new_in(scratch.path())?.into_temp_path();
     let staged_path: &Path = staged.as_ref();
-    let verify_source = || {
-        if before != source_state(src)? {
-            return Err(io::Error::other(
-                "source changed during copy; no new snapshot installed",
-            ));
-        }
-        Ok(())
-    };
-    let mut last_probe = Instant::now();
-    let mut bytes_since_probe = 0;
-    let mut check_progress = |bytes| {
-        bytes_since_probe += bytes;
-        if live_library
-            && bytes_since_probe >= COPY_CHUNK_BYTES
-            && last_probe.elapsed() >= Duration::from_secs(1)
-        {
-            verify_source()?;
-            last_probe = Instant::now();
-            bytes_since_probe = 0;
-        }
-        Ok(())
-    };
-    copy_contents(src, staged_path, before.0.len, &mut check_progress)?;
-    if let Some(wal) = &before.1 {
+    copy_contents(src, staged_path, before.0.len)?;
+    if let Some(wal) = before.1.as_ref().filter(|wal| wal.len != 0) {
         copy_contents(
             &sqlite_sidecar_path(src, "wal"),
             &sqlite_sidecar_path(staged_path, "wal"),
             wal.len,
-            check_progress,
         )?;
     }
-    after_copy();
-    verify_source()?;
+    if before != source_state(src)? {
+        return Err(io::Error::other(
+            "source changed during copy; no new snapshot installed",
+        ));
+    }
+    install_snapshot(staged, dst, origin)?;
+    Ok(before.0)
+}
+
+fn install_snapshot(
+    staged: tempfile::TempPath,
+    dst: &Path,
+    origin: &MirrorOrigin,
+) -> io::Result<()> {
+    let library = !matches!(origin, MirrorOrigin::Guide(_));
+    let staged_path: &Path = staged.as_ref();
     // Rebuild SHM locally, validate the guide/library schema and let SQLite replay
     // committed WAL frames. Never copy a live SHM file or touch SQLite on the NAS.
     let db = Connection::open(staged_path).map_err(io::Error::other)?;
@@ -527,7 +492,7 @@ fn copy_snapshot_with_hooks(
     if !dst.try_exists()? && !has_sidecars(dst)? {
         drop(db);
         staged.persist_noclobber(dst).map_err(|err| err.error)?;
-        return Ok(before.0);
+        return Ok(());
     }
     // SQLite serializes installation with readers and writers, including WAL readers.
     // Only a confirmed corrupt standalone destination needs filesystem replacement.
@@ -549,8 +514,7 @@ fn copy_snapshot_with_hooks(
             staged.persist(dst).map_err(|err| err.error)
         }
         Err(e) => Err(io::Error::other(e)),
-    }?;
-    Ok(before.0)
+    }
 }
 
 fn has_sidecars(path: &Path) -> io::Result<bool> {
@@ -583,21 +547,63 @@ fn sync_mirror(src: &Path, dst: &Path, force: bool) -> io::Result<bool> {
     Ok(true)
 }
 
+pub(super) enum ScheduleSource {
+    Mirror,
+    CheckLive,
+    Fallback,
+}
+
 pub(super) fn sync_library_db_from_source(
     source: &super::owned::LibrarySource,
     configured_databases: &[PathBuf],
     force: bool,
     report: impl Fn(String),
-) -> Result<String, String> {
+) -> Result<(String, ScheduleSource), String> {
     use super::owned::LibrarySource;
     let dst = local_library_db_path();
     source_guard::check(&dst, configured_databases.iter().map(PathBuf::as_path))
         .map_err(|e| e.to_string())?;
     match source {
-        LibrarySource::Snapshots(dir) => snapshots::refresh(dir, &dst, report),
-        LibrarySource::Live(src) => recover_library(src, &dst, force, report),
-        LibrarySource::Manual(_) => manual_library_snapshot(&dst).map_err(|e| e.to_string()),
+        LibrarySource::Snapshots(dir) => {
+            snapshots::refresh(dir, &dst, report).map(|s| (s, ScheduleSource::Mirror))
+        }
+        LibrarySource::Live(src) => refresh_live_library(src, &dst, force, report),
+        LibrarySource::Manual(_) => manual_library_snapshot(&dst)
+            .map(|s| (s, ScheduleSource::Mirror))
+            .map_err(|e| e.to_string()),
     }
+}
+
+#[derive(Debug)]
+pub(super) enum RecordingReadError {
+    Layout(String),
+    Unavailable(io::Error),
+}
+
+impl From<io::Error> for RecordingReadError {
+    fn from(error: io::Error) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
+pub(super) fn read_live_recordings(
+    src: &Path,
+) -> Result<(super::scheduled::ScheduledIndex, u64), RecordingReadError> {
+    let mirror = local_library_db_path();
+    source_guard::check(&mirror, [src])?;
+    if !matches!(read_mirror_origin(&mirror)?,
+        Some(MirrorOrigin::LiveLibrary { source, .. }) if source == src)
+    {
+        return Err(RecordingReadError::Layout(
+            "No live library copy for this connection".into(),
+        ));
+    }
+    let result = recordings::read(src, &mirror);
+    if matches!(&result, Err(RecordingReadError::Unavailable(e)) if e.kind() == io::ErrorKind::WouldBlock)
+    {
+        return recordings::read(src, &mirror);
+    }
+    result
 }
 
 fn provenance_path(dst: &Path) -> PathBuf {
@@ -619,7 +625,17 @@ fn previous_live_snapshot(src: &Path, dst: &Path, allow_backup: bool) -> Option<
     // installed in the same SQLite transaction identifies the mirror's contents.
     let (source, message) = match read_mirror_origin(dst).ok()?? {
         MirrorOrigin::LiveLibrary { source, message } => (source, message),
-        MirrorOrigin::LiveLibraryBackup { source, message } if allow_backup => (source, message),
+        MirrorOrigin::LiveLibraryBackup {
+            source,
+            mut message,
+        } if allow_backup => {
+            // Older mirrors stored instructions for a button that no longer exists.
+            if let Some((description, _)) = message.rsplit_once(" Live source is still configured;")
+            {
+                message.truncate(description.len());
+            }
+            (source, message)
+        }
         _ => return None,
     };
     (source == src && usable_library(dst)).then_some(message)
@@ -661,46 +677,46 @@ fn backup_candidates(src: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     Ok(candidates)
 }
 
-/// Read the live library once per refresh. A busy DVR can be retried by the user later.
-/// A backup never advances the live-source freshness marker.
+#[cfg(test)]
 fn recover_library(
     src: &Path,
     dst: &Path,
     force: bool,
     report: impl Fn(String),
 ) -> Result<String, String> {
+    refresh_live_library(src, dst, force, report).map(|(message, _)| message)
+}
+
+/// A backup never advances the live-source freshness marker.
+fn refresh_live_library(
+    src: &Path,
+    dst: &Path,
+    force: bool,
+    report: impl Fn(String),
+) -> Result<(String, ScheduleSource), String> {
     source_guard::check(dst, [src]).map_err(|e| e.to_string())?;
     if !force && !mirror_due(dst) {
         if let Some(previous) = previous_live_snapshot(src, dst, false) {
-            return Ok(previous);
+            return Ok((previous, ScheduleSource::CheckLive));
         }
     }
-    report("Checking the live Plex library before copying...".into());
-    let message = format!(
-        "Library snapshot: live source {}, copied {}.",
-        src.display(),
-        chrono::Local::now().format("%Y-%m-%d %H:%M")
-    );
-    let origin = MirrorOrigin::LiveLibrary {
-        source: src.to_path_buf(),
-        message: message.clone(),
-    };
-    let failure = match copy_with_origin(src, dst, false, &origin) {
-        Ok(_) => {
+    report("Copying the live Plex library (read-only)...".into());
+    let failure = match live::refresh(src, dst, &report) {
+        Ok(message) => {
             let _ = fs::write(last_sync_marker_path(dst), b"ok");
-            return Ok(message);
+            return Ok((message, ScheduleSource::Mirror));
         }
         Err(error) => error,
     };
     if let Some(previous) = previous_live_snapshot(src, dst, true) {
-        return Ok(format!("Live library unavailable ({failure}). Keeping {previous} Use Retry owned scan when Plex is idle."));
+        return Ok((format!("Live library unavailable ({failure}). Keeping {previous} Choose Refresh library database when Plex is available."), ScheduleSource::Fallback));
     }
     report("Live copy unavailable; checking completed dated Plex library backups...".into());
     let mut rejected = Vec::new();
     match backup_candidates(src) {
         Ok(candidates) => {
             for (date, backup) in candidates {
-                let message = format!("Library snapshot: Plex backup dated {date}, {}. Owned and recording badges reflect that date. Live source is still configured; use Retry owned scan to update.", backup.display());
+                let message = format!("Library snapshot: Plex backup dated {date}, {}. Owned and recording badges reflect that date.", backup.display());
                 let origin = MirrorOrigin::LiveLibraryBackup {
                     source: src.to_path_buf(),
                     message: message.clone(),
@@ -709,7 +725,7 @@ fn recover_library(
                     Ok(_) => {
                         // Keep this mirror due so the next launch tries the live source again.
                         let _ = fs::remove_file(last_sync_marker_path(dst));
-                        return Ok(message);
+                        return Ok((message, ScheduleSource::Fallback));
                     }
                     Err(e) => rejected.push(format!("{}: {e}", backup.display())),
                 }
@@ -717,7 +733,7 @@ fn recover_library(
         }
         Err(e) => rejected.push(e.to_string()),
     }
-    Err(format!("No usable library snapshot. Live file copy failed: {failure}. No completed, valid dated backup was available. {} Check the share, or use Retry owned scan after the recording finishes. You can also choose Guide only in Connect to Plex.", rejected.join("; ")))
+    Err(format!("No usable library snapshot. Live file copy failed: {failure}. No completed, valid dated backup was available. {} Check the share and choose Refresh library database when Plex is available. You can also choose Guide only in Connect to Plex.", rejected.join("; ")))
 }
 
 fn attach_cached_posters(items: &mut [PrepItem]) {
@@ -906,10 +922,10 @@ impl crate::app::PexApp {
                         self.rows = list
                             .into_iter()
                             .map(|item| {
-                                let airing = item.begins_at.and_then(|ts| {
+                                let timestamp = |ts: i64| {
                                     SystemTime::UNIX_EPOCH
                                         .checked_add(Duration::from_secs(u64::try_from(ts).ok()?))
-                                });
+                                };
 
                                 let channel_raw = item
                                     .channel_call_sign
@@ -948,7 +964,8 @@ impl crate::app::PexApp {
                                     title: item.title,
                                     url: item.thumb_url,
                                     key: item.key,
-                                    airing,
+                                    airing: item.begins_at.and_then(timestamp),
+                                    airing_end: item.ends_at.and_then(timestamp),
                                     year: item.year,
                                     channel: channel_display,
                                     channel_raw,
@@ -1040,6 +1057,27 @@ impl crate::app::PexApp {
 #[cfg(test)]
 mod guide_tests {
     use super::*;
+
+    #[test]
+    fn guide_end_prefers_explicit_time_then_duration_in_milliseconds() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("test_fixtures.sql")).unwrap();
+        assert_eq!(read_guide_airings(&db, |_| {}).unwrap()[0].ends_at, None);
+        db.execute_batch(
+            "ALTER TABLE media_items ADD COLUMN ends_at INTEGER;
+            ALTER TABLE media_items ADD COLUMN duration INTEGER;
+            UPDATE media_items SET begins_at=100, ends_at=200, duration=7200000;
+            INSERT INTO media_items(metadata_item_id,begins_at,ends_at,duration) VALUES
+            (1,200,NULL,7200000), (1,300,200,0), (1,400,NULL,-1000);",
+        )
+        .unwrap();
+        let ends: Vec<_> = read_guide_airings(&db, |_| {})
+            .unwrap()
+            .into_iter()
+            .map(|row| row.ends_at)
+            .collect();
+        assert_eq!(ends, [Some(200), Some(7400), None, None]);
+    }
 
     #[test]
     fn each_airing_uses_its_own_quality_and_preserves_unknown() {
@@ -1311,7 +1349,7 @@ mod mirror_tests {
         library(&dir.path().join("com.plexapp.plugins.library.db-2020-13-01"));
         let attempts = std::cell::Cell::new(0);
         let message = recover_library(&src, &dst, false, |s| {
-            if s.starts_with("Checking the live Plex library") {
+            if s.starts_with("Copying the live Plex library") {
                 attempts.set(attempts.get() + 1);
             }
         })
@@ -1371,7 +1409,7 @@ mod mirror_tests {
         fs::write(sqlite_sidecar_path(&src, "journal"), b"busy").unwrap();
         let error = recover_library(&src, &dst, false, |_| {}).unwrap_err();
         assert!(error.contains("Live file copy failed"));
-        assert!(error.contains("Retry owned scan"));
+        assert!(error.contains("Refresh library database"));
         assert!(!dst.exists());
         assert!(!last_sync_marker_path(&dst).exists());
     }
@@ -1430,7 +1468,7 @@ mod mirror_tests {
         fs::write(&journal, b"busy").unwrap();
         let attempts = std::cell::Cell::new(0);
         let first = recover_library(&src, &dst, true, |message| {
-            if message.starts_with("Checking the live Plex library") {
+            if message.starts_with("Copying the live Plex library") {
                 attempts.set(attempts.get() + 1);
             }
         });
@@ -1465,35 +1503,23 @@ mod mirror_tests {
         let src = dir.path().join("source.db");
         let dst = dir.path().join("local.db");
         library(&src);
-        let origin = MirrorOrigin::LiveLibrary {
-            source: src.clone(),
-            message: "Initial fixture".into(),
-        };
-        copy_with_origin(&src, &dst, false, &origin).unwrap();
+        recover_library(&src, &dst, true, |_| {}).unwrap();
         let old = fs::read(&dst).unwrap();
-        let error = copy_snapshot_with_hooks(
-            &src,
-            &dst,
-            &origin,
-            false,
-            || {},
-            || {
-                Connection::open(&src)
-                    .unwrap()
-                    .execute("UPDATE metadata_items SET title='changed'", [])
-                    .unwrap();
-            },
-        )
+        let error = live::attempt(&src, &dst, &|_| {}, || {
+            Connection::open(&src)
+                .unwrap()
+                .execute("UPDATE metadata_items SET title='changed'", [])
+                .unwrap();
+        })
         .unwrap_err();
-        assert!(error.to_string().contains("source changed during copy"));
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(old, fs::read(&dst).unwrap());
     }
 
     #[test]
-    fn wal_only_commit_in_preflight_skips_transfer_then_a_quiet_refresh_replays_it() {
+    fn wal_only_commit_during_main_transfer_is_included_in_the_first_copy() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("library.db");
-        // Staging is created beside the destination only when the transfer starts.
         let dst = dir.path().join("local/plex_library.db");
         library(&src);
         let writer = Connection::open(&src).unwrap();
@@ -1504,27 +1530,14 @@ mod mirror_tests {
             .execute("UPDATE metadata_items SET title='First commit'", [])
             .unwrap();
         let main = file_state(&src, 100).unwrap();
-        let err = copy_snapshot_with_hooks(
-            &src,
-            &dst,
-            &MirrorOrigin::LiveLibrary {
-                source: src.clone(),
-                message: "Fixture".into(),
-            },
-            false,
-            || {
-                writer
-                    .execute("UPDATE metadata_items SET title='Later commit'", [])
-                    .unwrap();
-            },
-            || panic!("copied an active library"),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("skipped the full copy"));
+        live::attempt(&src, &dst, &|_| {}, || {
+            writer
+                .execute("UPDATE metadata_items SET title='Later commit'", [])
+                .unwrap();
+        })
+        .unwrap();
         assert_eq!(main, file_state(&src, 100).unwrap());
-        assert!(!dst.parent().unwrap().exists());
         assert!(source_state(&src).unwrap().1.unwrap().len > 0);
-        recover_library(&src, &dst, true, |_| {}).unwrap();
         let local = Connection::open_with_flags(&dst, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let title: String = local
             .query_row("SELECT title FROM metadata_items", [], |row| row.get(0))
@@ -1533,41 +1546,15 @@ mod mirror_tests {
     }
 
     #[test]
-    fn bounded_transfer_does_not_follow_growth_and_detects_truncation_between_chunks() {
-        use std::io::Write;
+    fn bounded_transfer_copies_only_the_captured_length_and_rejects_truncation() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("payload");
         let dst = dir.path().join("staged");
-        let length = COPY_CHUNK_BYTES + 8;
-        let writer = fs::File::create(&src).unwrap();
-        writer.set_len(length).unwrap();
-        drop(writer);
-        let mut bytes_copied = 0;
-        copy_contents(&src, &dst, length, |bytes| {
-            bytes_copied += bytes;
-            if bytes_copied == COPY_CHUNK_BYTES {
-                fs::OpenOptions::new()
-                    .append(true)
-                    .open(&src)?
-                    .write_all(b"new frames")?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(bytes_copied, length);
-        assert_eq!(fs::metadata(&dst).unwrap().len(), length);
-        assert!(fs::metadata(&src).unwrap().len() > length);
-
-        let err = copy_contents(&src, &dst, length, |bytes| {
-            assert_eq!(bytes, COPY_CHUNK_BYTES);
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&src)?
-                .set_len(bytes)
-        })
-        .unwrap_err();
+        fs::write(&src, b"main data and new frames").unwrap();
+        copy_contents(&src, &dst, 9).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"main data");
+        let err = copy_contents(&src, &dst, 100).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-        assert_eq!(fs::metadata(&dst).unwrap().len(), COPY_CHUNK_BYTES);
     }
 
     fn source(path: &Path) -> Connection {
