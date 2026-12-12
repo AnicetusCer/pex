@@ -4,6 +4,7 @@
 - **Refresh library database** can reuse a verified local copy and read just the committed changes from Plex. The optional cache needs about one extra library database of disk space. A change to the main database or a log reset can still require a full copy.
 - Recording badges stay visible while a film is on air, even after a refresh. PEX keeps the booked showing on the card ahead of later repeats. **REC** identifies a matched booking. **Film REC** indicates a film request when Plex still lists an old time and the exact showing is uncertain. These badges describe the schedule. Check Plex DVR Schedule to confirm live recording.
 - Refresh controls and scan messages now live in **Advanced**, keeping the guide clear. If a quick check cannot reach Plex, existing badges remain in place. The guide also adapts better to narrow windows.
+- Updated the JSON, URL and font libraries in both portable builds.
 
 # Pex 1.2.6
 
